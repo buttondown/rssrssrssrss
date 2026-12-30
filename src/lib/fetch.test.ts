@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { createLimiter, parseFeedsFromUrls } from "@/lib/rss";
+import {
+  createHostThrottle,
+  createLimiter,
+  parseFeedsFromUrls,
+} from "@/lib/rss";
 import worker from "../worker";
 
 const rss = (title: string) => `<?xml version="1.0" encoding="UTF-8"?>
@@ -14,6 +18,11 @@ const rss = (title: string) => `<?xml version="1.0" encoding="UTF-8"?>
     </item>
   </channel>
 </rss>`;
+
+const rssResponse = (title: string) =>
+  new Response(rss(title), {
+    headers: { "content-type": "application/rss+xml" },
+  });
 
 const originalFetch = globalThis.fetch;
 const originalError = console.error;
@@ -38,6 +47,20 @@ function limitConnections(max = 6) {
     limit(() => originalFetch(input, init))) as typeof fetch;
 }
 
+// A task that records when each run starts, and the most that ran at once.
+function trackedTask(durationMs: number) {
+  const begun = Date.now();
+  let active = 0;
+  const stats = { starts: [] as number[], peak: 0 };
+  const task = async () => {
+    stats.starts.push(Date.now() - begun);
+    stats.peak = Math.max(stats.peak, ++active);
+    await Bun.sleep(durationMs);
+    active--;
+  };
+  return { stats, task };
+}
+
 // An in-memory stand-in for the Workers Cache API.
 function stubCache() {
   const store = new Map<string, Response>();
@@ -57,21 +80,17 @@ function stubCache() {
 describe("createLimiter", () => {
   it("runs at most max tasks at once, in order", async () => {
     const limit = createLimiter(2);
-    let active = 0;
-    let peak = 0;
+    const { stats, task } = trackedTask(10);
     const order: number[] = [];
     await Promise.all(
       [0, 1, 2, 3, 4].map((i) =>
-        limit(async () => {
-          active++;
-          peak = Math.max(peak, active);
+        limit(() => {
           order.push(i);
-          await Bun.sleep(10);
-          active--;
+          return task();
         }),
       ),
     );
-    expect(peak).toBe(2);
+    expect(stats.peak).toBe(2);
     expect(order).toEqual([0, 1, 2, 3, 4]);
   });
 
@@ -84,7 +103,90 @@ describe("createLimiter", () => {
   });
 });
 
+describe("createHostThrottle", () => {
+  // Runs one task per URL, and returns when they started and the most at once.
+  async function throttled(
+    urls: string[],
+    { delayMs = 50, startWithinMs = 5000, taskMs = 20 } = {},
+  ) {
+    const takeTurn = createHostThrottle(delayMs, Date.now() + startWithinMs);
+    const { stats, task } = trackedTask(taskMs);
+    await Promise.all(urls.map((url) => takeTurn(url, task)));
+    return stats;
+  }
+
+  it("runs tasks for one host one at a time, with a delay between", async () => {
+    const { starts, peak } = await throttled([
+      "http://one.test/a",
+      "http://one.test/b",
+      "http://one.test/c",
+    ]);
+    expect(peak).toBe(1);
+    // Allow a little timer slack below 20 + 50.
+    expect(starts[1] - starts[0]).toBeGreaterThanOrEqual(65);
+    expect(starts[2] - starts[1]).toBeGreaterThanOrEqual(65);
+  });
+
+  it("does not make different hosts wait for each other", async () => {
+    const { peak } = await throttled([
+      "http://one.test/",
+      "http://two.test/",
+      "http://three.test/",
+    ]);
+    expect(peak).toBe(3);
+  });
+
+  it("starts every task in time when a host is slow", async () => {
+    const { starts } = await throttled(Array(8).fill("http://slow.test/"), {
+      startWithinMs: 400,
+      taskMs: 500,
+    });
+    expect(starts).toHaveLength(8);
+    expect(Math.max(...starts)).toBeLessThan(450);
+  });
+
+  it("gives the host its next turn when a task fails", async () => {
+    const takeTurn = createHostThrottle(0, Date.now() + 5000);
+    const [failed, ok] = await Promise.allSettled([
+      takeTurn("http://one.test/a", () => Promise.reject(new Error("boom"))),
+      takeTurn("http://one.test/b", async () => "ok"),
+    ]);
+    expect(failed.status).toBe("rejected");
+    expect(ok).toEqual({ status: "fulfilled", value: "ok" });
+  });
+});
+
 describe("parseFeedsFromUrls", () => {
+  it("loads many feeds from a host that rejects concurrent requests", async () => {
+    let active = 0;
+    const server = Bun.serve({
+      port: 9992,
+      async fetch(req) {
+        active++;
+        try {
+          if (active > 1) {
+            return new Response("Forbidden", { status: 403 });
+          }
+          await Bun.sleep(20);
+          return rssResponse(new URL(req.url).pathname);
+        } finally {
+          active--;
+        }
+      },
+    });
+    quiet();
+    try {
+      const urls = Array.from(
+        { length: 13 },
+        (_, i) => `http://localhost:9992/feed/${i}`,
+      );
+      const results = await parseFeedsFromUrls(urls, { hostDelayMs: 10 });
+      expect(results.filter(({ error }) => error)).toEqual([]);
+    } finally {
+      server.stop(true);
+    }
+  });
+
   it("loads feeds queued behind slow servers", async () => {
     const server = Bun.serve({
       port: 9997,
@@ -93,9 +195,7 @@ describe("parseFeedsFromUrls", () => {
         if (pathname.startsWith("/slow/")) {
           await Bun.sleep(5000);
         }
-        return new Response(rss(pathname), {
-          headers: { "content-type": "application/rss+xml" },
-        });
+        return rssResponse(pathname);
       },
     });
     quiet();
@@ -191,9 +291,7 @@ describe("parseFeedsFromUrls", () => {
       port: 9994,
       fetch() {
         hits++;
-        return new Response(rss(title), {
-          headers: { "content-type": "application/rss+xml" },
-        });
+        return rssResponse(title);
       },
     });
     const store = stubCache();
@@ -222,9 +320,7 @@ describe("GET /api/merge - caching", () => {
       fetch(req) {
         const { pathname } = new URL(req.url);
         if (pathname === "/ok.xml") {
-          return new Response(rss("OK"), {
-            headers: { "content-type": "application/rss+xml" },
-          });
+          return rssResponse("OK");
         }
         return new Response("Not found", { status: 404 });
       },

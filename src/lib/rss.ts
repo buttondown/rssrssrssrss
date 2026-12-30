@@ -24,6 +24,9 @@ const FETCH_TIMEOUT_MS = 10000;
 // All feeds in a merge must load by then. A refresh in waitUntil is canceled
 // 30 seconds after the response, so leave room to build and cache the merge.
 const MERGE_DEADLINE_MS = 20000;
+// Wait this long after a host responds before sending it another request. Some
+// hosts answer 403 or 429 when a merge requests many of their feeds at once.
+const HOST_DELAY_MS = 250;
 // Share each upstream feed across merged feeds for FEED_FRESH_SECONDS, and
 // keep it for FEED_STALE_SECONDS more in case the feed fails to load later.
 const FEED_FRESH_SECONDS = 600;
@@ -119,11 +122,13 @@ export type FetchOptions = {
   concurrency?: number;
   fetchTimeoutMs?: number;
   deadlineMs?: number;
+  hostDelayMs?: number;
 };
 
 // Shared by every fetch in one merge.
 type FetchSession = {
   limit: <T>(task: () => Promise<T>) => Promise<T>;
+  takeTurn: <T>(url: string, task: () => Promise<T>) => Promise<T>;
   fetchTimeoutMs: number;
   deadline: number;
 };
@@ -152,11 +157,54 @@ export function createLimiter(max: number) {
   };
 }
 
+// Run tasks for the same host one at a time, `delayMs` apart. Tasks for
+// different hosts do not wait for each other.
+//
+// A host with many feeds, or slow ones, could use up the whole merge that way.
+// So each turn lasts at most an equal share of the time left until `startBy`,
+// and the next task then starts even if the last one is still running.
+export function createHostThrottle(delayMs: number, startBy: number) {
+  const hosts = new Map<string, { waiting: number; free: Promise<void> }>();
+  return async function takeTurn<T>(
+    url: string,
+    task: () => Promise<T>,
+  ): Promise<T> {
+    // An invalid URL gets its own turn, and fails when it is fetched.
+    const key = URL.parse(url)?.host ?? url;
+    const host = hosts.get(key) ?? { waiting: 0, free: Promise.resolve() };
+    hosts.set(key, host);
+
+    const previous = host.free;
+    let release = () => {};
+    host.free = new Promise((resolve) => {
+      release = resolve;
+    });
+    host.waiting++;
+    await previous;
+
+    const share = (startBy - Date.now()) / host.waiting;
+    host.waiting--;
+    const result = task();
+    const turn = result
+      .catch(() => {})
+      .then(() => new Promise<void>((resolve) => setTimeout(resolve, delayMs)));
+    withDeadline(turn, Date.now() + share).then(release, release);
+    return result;
+  };
+}
+
 function createSession(options: FetchOptions = {}): FetchSession {
+  const fetchTimeoutMs = options.fetchTimeoutMs ?? FETCH_TIMEOUT_MS;
+  const deadline = Date.now() + (options.deadlineMs ?? MERGE_DEADLINE_MS);
   return {
     limit: createLimiter(options.concurrency ?? MAX_CONCURRENT_FETCHES),
-    fetchTimeoutMs: options.fetchTimeoutMs ?? FETCH_TIMEOUT_MS,
-    deadline: Date.now() + (options.deadlineMs ?? MERGE_DEADLINE_MS),
+    // Start every fetch early enough to get its full timeout.
+    takeTurn: createHostThrottle(
+      options.hostDelayMs ?? HOST_DELAY_MS,
+      deadline - fetchTimeoutMs,
+    ),
+    fetchTimeoutMs,
+    deadline,
   };
 }
 
@@ -186,13 +234,14 @@ async function withDeadline<T>(
 }
 
 // Fetch a feed from its server. The timeout starts once a connection is free,
-// so feeds queued behind slow servers do not time out while they wait.
+// so feeds queued behind slow servers do not time out while they wait. Wait for
+// the host's turn first, so waiting feeds do not hold a connection.
 async function fetchUpstream(
   url: string,
   session: FetchSession,
 ): Promise<FetchedFeed> {
   let deadline = session.deadline;
-  const response = await session.limit(() => {
+  const request = () => {
     deadline = Math.min(Date.now() + session.fetchTimeoutMs, session.deadline);
     if (deadline <= Date.now()) {
       return Promise.reject(timeoutError());
@@ -208,7 +257,8 @@ async function fetchUpstream(
       }),
       deadline,
     );
-  });
+  };
+  const response = await session.takeTurn(url, () => session.limit(request));
   const body = Buffer.from(
     await withDeadline(response.arrayBuffer(), deadline),
   );
